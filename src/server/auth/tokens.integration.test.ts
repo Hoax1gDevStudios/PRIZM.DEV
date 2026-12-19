@@ -37,8 +37,8 @@ describe("authentication action tokens", () => {
     expect(stored[0]?.tokenHash).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(stored)).not.toContain(rawToken);
 
-    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-09T08:05:00Z"))).resolves.toBe(true);
-    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-09T08:06:00Z"))).resolves.toBe(false);
+    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-09T08:05:00Z"))).resolves.toEqual({ passwordSetupToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-09T08:06:00Z"))).resolves.toBeNull();
     const [verified] = await db.select({ emailVerified: users.emailVerified }).from(users).where(eq(users.id, user.id));
     expect(verified?.emailVerified?.toISOString()).toBe("2026-11-09T08:05:00.000Z");
     const events = await db.select().from(authSecurityEvents);
@@ -127,7 +127,7 @@ describe("authentication action tokens", () => {
 
     await expect(tokens.requestEmailVerification(user.email, {}, { delivery, now, tokenFactory: () => rawToken }))
       .resolves.toEqual({ accepted: true, deliveryOutcome: "provider_failed" });
-    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-12T10:01:00Z"))).resolves.toBe(false);
+    await expect(tokens.verifyEmailToken(rawToken, {}, new Date("2026-11-12T10:01:00Z"))).resolves.toBeNull();
     const [stored] = await db.select().from(authActionTokens);
     expect(stored?.usedAt?.toISOString()).toBe(now.toISOString());
     expect(stored?.tokenHash).not.toBe(rawToken);

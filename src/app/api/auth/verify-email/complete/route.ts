@@ -15,6 +15,6 @@ export async function POST(request: Request) {
   if (!limit.allowed) return NextResponse.json({ message: "Too many attempts. Try again later." }, { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds) } });
   const verified = await verifyEmailToken(parsed.data, { clientIp: trustedClientIp(request.headers) });
   return verified
-    ? NextResponse.json({ verified: true }, { headers: { "Cache-Control": "no-store" } })
+    ? NextResponse.json({ verified: true, passwordSetupToken: verified.passwordSetupToken }, { headers: { "Cache-Control": "no-store" } })
     : NextResponse.json({ message: "The verification link is invalid or expired." }, { status: 400, headers: { "Cache-Control": "no-store" } });
 }

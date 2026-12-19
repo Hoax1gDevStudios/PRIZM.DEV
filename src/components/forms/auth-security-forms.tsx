@@ -31,7 +31,12 @@ export function VerifyEmailTokenForm({ token }: { token: string }) {
   async function verify() {
     setPending(true);
     const response = await fetch("/api/auth/verify-email/complete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
-    const result = await response.json() as { message?: string };
+    const result = await response.json() as { message?: string; passwordSetupToken?: string | null };
+    if (response.ok && result.passwordSetupToken) {
+      // The password chosen at registration is discarded; the mailbox owner sets it now.
+      window.location.assign(`/reset-password?token=${encodeURIComponent(result.passwordSetupToken)}`);
+      return;
+    }
     setPending(false);
     setMessage(response.ok ? "Email verified. You can now sign in." : result.message ?? "Verification failed.");
   }
