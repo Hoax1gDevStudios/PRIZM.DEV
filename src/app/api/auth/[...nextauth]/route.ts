@@ -10,13 +10,37 @@ const handler = NextAuth(authOptions);
 
 export { handler as GET };
 
+/**
+ * Reads the credentials body exactly the way next-auth does (JSON is checked before urlencoded, by substring), so the
+ * address that is rate limited is always the address that is authenticated. Parsing it any other way, for example as
+ * form data, lets a request that declares both types be limited as an empty form but authenticated as JSON.
+ */
+async function readCredentialsBody(request: NextRequest): Promise<unknown> {
+  const contentType = request.headers.get("content-type") ?? "";
+  try {
+    if (contentType.includes("application/json")) return await request.clone().json();
+    if (contentType.includes("application/x-www-form-urlencoded")) {
+      return Object.fromEntries(new URLSearchParams(await request.clone().text()));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function POST(request: NextRequest, context: unknown) {
   if (!request.nextUrl.pathname.endsWith("/callback/credentials")) {
     return handler(request, context);
   }
 
-  const parsed = loginSchema.safeParse(Object.fromEntries(await request.clone().formData()));
-  if (!parsed.success) return handler(request, context);
+  const parsed = loginSchema.safeParse(await readCredentialsBody(request));
+  if (!parsed.success) {
+    // Never forward credentials that were not rate limited: refuse with the same generic failure as a wrong password.
+    return NextResponse.json(
+      { url: new URL("/login?error=CredentialsSignin", request.url).toString() },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
+    );
+  }
 
   const limit = await consumeRequestLimits(request, parsed.data.email, "login", "login_ip");
   if (!limit.allowed) {
