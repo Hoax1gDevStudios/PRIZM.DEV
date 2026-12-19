@@ -4,7 +4,7 @@ import { getServerEnv } from "@/config/env";
 import { passwordSchema } from "@/modules/auth/validation";
 import { hashPassword } from "@/modules/auth/password";
 import { getDatabase } from "@/server/db";
-import { authActionTokens, sessions, users } from "@/server/db/schema";
+import { accounts, authActionTokens, sessions, users } from "@/server/db/schema";
 import { getConfiguredAuthEmailDelivery } from "./delivery-config";
 import type { AuthEmailDelivery } from "./email-delivery";
 import { recordAuthSecurityEvent } from "./events";
@@ -138,15 +138,24 @@ export async function verifyEmailToken(
   return result ? { passwordSetupToken: result.passwordSetupToken } : null;
 }
 
+async function hasLinkedProvider(userId: string): Promise<boolean> {
+  const [linked] = await getDatabase().select({ provider: accounts.provider }).from(accounts).where(eq(accounts.userId, userId)).limit(1);
+  return Boolean(linked);
+}
+
 export async function requestPasswordReset(
   email: string,
   context: RequestContext = {},
   deps: TokenRequestDeps = {},
 ): Promise<{ accepted: true; deliveryOutcome: AuthEmailDeliveryOutcome }> {
   const now = deps.now ?? new Date();
-  const [user] = await getDatabase().select({ id: users.id, email: users.email, name: users.name, passwordHash: users.passwordHash })
+  const [user] = await getDatabase().select({ id: users.id, email: users.email, name: users.name, passwordHash: users.passwordHash, emailVerified: users.emailVerified })
     .from(users).where(eq(users.email, email)).limit(1);
-  if (!user?.passwordHash) {
+  // A verified, password-less account with no linked sign-in provider is a registrant who has not finished choosing a
+  // password (their setup link expired or was lost). Proof of the mailbox was already given, so it may be reissued.
+  // Accounts that sign in through a provider (for example GitHub) never get a password this way.
+  const awaitingPasswordSetup = Boolean(user && !user.passwordHash && user.emailVerified && !(await hasLinkedProvider(user.id)));
+  if (!user || (!user.passwordHash && !awaitingPasswordSetup)) {
     await recordAuthSecurityEvent({ eventType: "password_reset_requested", outcome: "accepted", identifier: email, clientIp: context.clientIp });
     return { accepted: true, deliveryOutcome: "ineligible" };
   }

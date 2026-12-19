@@ -7,7 +7,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { describe, expect, it, vi } from "vitest";
 import { hashPassword, verifyPassword } from "@/modules/auth/password";
-import { authActionTokens, users } from "@/server/db/schema";
+import { accounts, authActionTokens, users } from "@/server/db/schema";
 import type { AuthEmailDelivery } from "./email-delivery";
 
 const ATTACKER_PASSWORD = "AttackerChosen-Password1";
@@ -87,4 +87,36 @@ describe("registration takeover (attacker registers a victim's address with thei
     expect(await db.select().from(authActionTokens).where(and(eq(authActionTokens.userId, account.id), eq(authActionTokens.purpose, "password_reset")))).toHaveLength(0);
     await client.close();
   });
+
+  it("lets a verified registrant who has no password request a fresh setup link, once, and complete it", async () => {
+    const { client, db, tokens } = await setup();
+    const [account] = await db.insert(users).values({ email: "stranded@example.test", emailVerified: new Date("2026-12-01T10:00:00Z"), passwordHash: null, accountStatus: "approved" }).returning();
+    if (!account) throw new Error("fixture");
+    const sent: string[] = [];
+    const delivery: AuthEmailDelivery = { async sendVerification() {}, async sendPasswordReset(m) { sent.push(m.resetUrl); }, async sendAccountStatus() {}, async sendPendingRegistration() {} };
+    const reissued = await tokens.requestPasswordReset("stranded@example.test", {}, { delivery, tokenFactory: () => "c".repeat(43) });
+    expect(reissued).toEqual({ accepted: true, deliveryOutcome: "provider_accepted" });
+    expect(sent).toHaveLength(1);
+    await expect(tokens.resetPasswordWithToken("c".repeat(43), VICTIM_PASSWORD)).resolves.toBe(true);
+    const [after] = await db.select().from(users).where(eq(users.id, account.id));
+    expect(await verifyPassword(VICTIM_PASSWORD, after?.passwordHash ?? "")).toBe(true);
+    await expect(tokens.resetPasswordWithToken("c".repeat(43), "Another-Password-3!")).resolves.toBe(false);
+    await client.close();
+  }, 60000);
+
+  it("does not offer a setup link to unverified accounts, unknown addresses or accounts that sign in through a provider", async () => {
+    const { client, db, tokens } = await setup();
+    const [unverified] = await db.insert(users).values({ email: "unverified@example.test", passwordHash: null }).returning();
+    const [oauth] = await db.insert(users).values({ email: "github@example.test", emailVerified: new Date(), passwordHash: null }).returning();
+    if (!unverified || !oauth) throw new Error("fixture");
+    await db.insert(accounts).values({ userId: oauth.id, type: "oauth", provider: "github", providerAccountId: "gh-1" });
+    const sent: string[] = [];
+    const delivery: AuthEmailDelivery = { async sendVerification() {}, async sendPasswordReset(m) { sent.push(m.resetUrl); }, async sendAccountStatus() {}, async sendPendingRegistration() {} };
+    for (const email of ["unverified@example.test", "github@example.test", "nobody@example.test"]) {
+      await expect(tokens.requestPasswordReset(email, {}, { delivery })).resolves.toEqual({ accepted: true, deliveryOutcome: "ineligible" });
+    }
+    expect(sent).toHaveLength(0);
+    expect(await db.select().from(authActionTokens)).toHaveLength(0);
+    await client.close();
+  }, 60000);
 });
