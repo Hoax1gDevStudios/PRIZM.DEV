@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/form-controls";
@@ -26,6 +27,7 @@ export function AuthEmailRequestForm({ endpoint, purpose }: { endpoint: string; 
 }
 
 export function VerifyEmailTokenForm({ token }: { token: string }) {
+  const router = useRouter();
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState(false);
   async function verify() {
@@ -34,7 +36,8 @@ export function VerifyEmailTokenForm({ token }: { token: string }) {
     const result = await response.json() as { message?: string; passwordSetupToken?: string | null };
     if (response.ok && result.passwordSetupToken) {
       // The password chosen at registration is discarded; the mailbox owner sets it now.
-      window.location.assign(`/reset-password?token=${encodeURIComponent(result.passwordSetupToken)}`);
+      // replace, not push: the verification link must not stay in history once consumed.
+      router.replace(`/reset-password?token=${encodeURIComponent(result.passwordSetupToken)}`);
       return;
     }
     setPending(false);
