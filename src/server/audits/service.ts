@@ -75,6 +75,7 @@ export async function claimNextAuditJob(workerId: string): Promise<ClaimedJob | 
       select id from audit_jobs
       where attempts < max_attempts
         and ((status = 'queued' and run_after <= now()) or (status = 'running' and lease_until < now()))
+        and exists (select 1 from workspaces w where w.id = audit_jobs.workspace_id and w.status = 'active')
       order by run_after asc, created_at asc
       for update skip locked
       limit 1

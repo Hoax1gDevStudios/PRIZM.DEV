@@ -245,15 +245,49 @@ test("email verification links are single use", async ({ page, request }) => {
     const user = await client.query<{ id: string }>("select id from users where email = $1", [email]);
     await client.query("insert into auth_action_tokens (user_id, purpose, token_hash, expires_at) values ($1, 'email_verification', $2, now() + interval '1 hour')", [user.rows[0]?.id, hash]);
   });
+  // Verifying proves mailbox ownership, so the password typed at registration (possibly by someone else) is discarded
+  // and the verifier is sent to choose their own.
   await page.goto(`/verify-email?token=${rawToken}`);
   await page.getByRole("button", { name: "Verify email" }).click();
-  await expect(page.getByRole("status")).toContainText("Email verified");
+  await page.waitForURL(/\/reset-password\?token=/);
+  const setupToken = new URL(page.url()).searchParams.get("token") ?? "";
+  expect(setupToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(setupToken).not.toBe(rawToken);
+  const afterVerify = await withDatabase((client) => client.query("select email_verified is not null as verified, password_hash is null as no_password, account_status from users where email = $1", [email]));
+  expect(afterVerify.rows[0]).toMatchObject({ verified: true, no_password: true, account_status: "pending" });
+
+  // The verification link itself is single use.
+  await page.goto(`/verify-email?token=${rawToken}`);
   await page.getByRole("button", { name: "Verify email" }).click();
   await expect(page.getByRole("status")).toContainText("invalid or expired");
-  const verified = await withDatabase((client) => client.query("select email_verified is not null as verified from users where email = $1", [email]));
-  expect(verified.rows[0]).toMatchObject({ verified: true });
-  const approval = await withDatabase((client) => client.query("select account_status from users where email = $1", [email]));
-  expect(approval.rows[0]).toMatchObject({ account_status: "pending" });
+
+  // The registration password never works; the verifier's own password does, but only once approved.
+  const chosen = "ChosenAfterVerify789";
+  await page.goto(`/reset-password?token=${setupToken}`);
+  await page.getByLabel("New password").fill(chosen);
+  await page.getByRole("button", { name: "Reset password" }).click();
+  await expect(page.getByRole("status")).toContainText("Password reset");
+  await signIn(page, email, password);
+  await expect(authenticationError(page)).toContainText("incorrect");
+  await signIn(page, email, chosen);
+  await expect(authenticationError(page)).toContainText("incorrect");
+  const pending = await withDatabase((client) => client.query("select account_status from users where email = $1", [email]));
+  expect(pending.rows[0]).toMatchObject({ account_status: "pending" });
+
+  // The setup link is single use too.
+  await page.goto(`/reset-password?token=${setupToken}`);
+  await page.getByLabel("New password").fill("AttackerReuse12345");
+  await page.getByRole("button", { name: "Reset password" }).click();
+  await expect(page.getByRole("status")).not.toContainText("Password reset");
+
+  // After administrator approval only the verifier's password signs in.
+  await withDatabase((client) => client.query("update users set account_status = 'approved' where email = $1", [email]));
+  await signIn(page, email, password);
+  await expect(authenticationError(page)).toContainText("incorrect");
+  await signIn(page, email, "AttackerReuse12345");
+  await expect(authenticationError(page)).toContainText("incorrect");
+  await signIn(page, email, chosen);
+  await expect(page).toHaveURL(/\/app\/workspaces\/new$/);
 });
 
 test("password reset is single use, changes credentials and invalidates session state", async ({ page, request }) => {
@@ -301,6 +335,78 @@ test("password reset never bypasses pending approval", async ({ page, request })
   await expect(authenticationError(page)).toContainText("incorrect");
   const state = await withDatabase((client) => client.query("select account_status from users where email = $1", [email]));
   expect(state.rows[0]).toMatchObject({ account_status: "pending" });
+});
+
+test("the login rate limit applies to JSON bodies and to a mislabelled content type", async ({ request }) => {
+  const email = fixtureEmail("ratelimit-bypass");
+  const csrf = await (await request.get("/api/auth/csrf")).json() as { csrfToken: string };
+  // next-auth reads this body as JSON because it checks application/json first; a form-data parse would skip the limit.
+  const body = JSON.stringify({ email, password: "WrongPassword-12345", csrfToken: csrf.csrfToken, json: "true" });
+  const statuses: number[] = [];
+  for (let attempt = 0; attempt < 14; attempt += 1) {
+    const response = await request.post("/api/auth/callback/credentials", {
+      data: body,
+      headers: { "content-type": "application/x-www-form-urlencoded; charset=application/json", origin },
+      maxRedirects: 0,
+    });
+    statuses.push(response.status());
+  }
+  const firstLimited = statuses.indexOf(429);
+  expect(firstLimited, `statuses: ${statuses.join(",")}`).toBeGreaterThanOrEqual(8);
+  expect(firstLimited).toBeLessThanOrEqual(11);
+  expect(statuses.slice(firstLimited).every((status) => status === 429)).toBe(true);
+});
+
+async function verifyAndGetSetupToken(request: APIRequestContext, email: string, marker: string): Promise<string> {
+  const rawToken = Buffer.from(randomUUID().replaceAll("-", "").padEnd(32, "0")).toString("base64url").slice(0, 43).padEnd(43, marker);
+  const hash = createHash("sha256").update(rawToken).digest("hex");
+  await withDatabase(async (client) => {
+    const user = await client.query<{ id: string }>("select id from users where email = $1", [email]);
+    await client.query("insert into auth_action_tokens (user_id, purpose, token_hash, expires_at) values ($1, 'email_verification', $2, now() + interval '1 hour')", [user.rows[0]?.id, hash]);
+  });
+  const verified = await request.post("/api/auth/verify-email/complete", { data: { token: rawToken }, headers: { origin } });
+  expect(verified.status()).toBe(200);
+  const result = await verified.json() as { verified: boolean; passwordSetupToken: string | null };
+  expect(result.verified).toBe(true);
+  expect(result.passwordSetupToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  return result.passwordSetupToken as string;
+}
+
+test("an expired password-setup token is refused", async ({ request }) => {
+  const email = fixtureEmail("setup-expired");
+  expect((await register(request, email)).status()).toBe(202);
+  const setupToken = await verifyAndGetSetupToken(request, email, "x");
+  await withDatabase((client) => client.query(
+    "update auth_action_tokens set created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour' where token_hash = $1",
+    [createHash("sha256").update(setupToken).digest("hex")],
+  ));
+  const late = await request.post("/api/auth/password-reset/complete", { data: { token: setupToken, password: "TooLateButTryingAnyway123" }, headers: { origin } });
+  expect(late.status()).toBe(400);
+  const state = await withDatabase((client) => client.query("select password_hash is null as no_password from users where email = $1", [email]));
+  expect(state.rows[0]).toMatchObject({ no_password: true });
+});
+
+test("only one of many concurrent submissions of a password-setup token succeeds", async ({ page, request }) => {
+  const email = fixtureEmail("setup-concurrent");
+  expect((await register(request, email)).status()).toBe(202);
+  const setupToken = await verifyAndGetSetupToken(request, email, "y");
+  const candidates = Array.from({ length: 8 }, (_, index) => `Concurrent${index}Password456`);
+  const responses = await Promise.all(candidates.map((candidate) => request.post("/api/auth/password-reset/complete", { data: { token: setupToken, password: candidate }, headers: { origin } })));
+  const statuses = responses.map((response) => response.status());
+  expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+  expect(statuses.filter((status) => status === 400)).toHaveLength(7);
+  const winner = candidates[statuses.indexOf(200)] as string;
+  const loser = candidates[statuses.indexOf(400)] as string;
+  const state = await withDatabase((client) => client.query(
+    "select auth_version, (select count(*)::int from auth_action_tokens t where t.user_id = users.id and t.used_at is null) as open_tokens from users where email = $1", [email],
+  ));
+  // One bump from verification discarding the registration password, one from setting the winner's password.
+  expect(state.rows[0]).toMatchObject({ auth_version: 2, open_tokens: 0 });
+  await approveAndVerify(email);
+  await signIn(page, email, loser);
+  await expect(authenticationError(page)).toContainText("incorrect");
+  await signIn(page, email, winner);
+  await expect(page).toHaveURL(/\/app\/workspaces\/new$/);
 });
 
 test("an authenticated user cannot open another workspace company", async ({ page, request }) => {

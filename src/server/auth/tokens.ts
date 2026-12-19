@@ -4,7 +4,7 @@ import { getServerEnv } from "@/config/env";
 import { passwordSchema } from "@/modules/auth/validation";
 import { hashPassword } from "@/modules/auth/password";
 import { getDatabase } from "@/server/db";
-import { authActionTokens, sessions, users } from "@/server/db/schema";
+import { accounts, authActionTokens, sessions, users } from "@/server/db/schema";
 import { getConfiguredAuthEmailDelivery } from "./delivery-config";
 import type { AuthEmailDelivery } from "./email-delivery";
 import { recordAuthSecurityEvent } from "./events";
@@ -82,9 +82,21 @@ export async function requestEmailVerification(
   }
 }
 
-export async function verifyEmailToken(rawToken: string, context: RequestContext = {}, now = new Date()): Promise<boolean> {
+/**
+ * Completes email verification. A password stored on an account whose email was never verified was chosen by whoever
+ * submitted the registration form, who need not own the mailbox (registering a victim's address with the attacker's
+ * password would otherwise hand the account to the attacker once the victim clicks the link). So on the first
+ * verification that credential is discarded and a single-use password-setup token is issued instead: the person who
+ * proved control of the mailbox chooses the password.
+ */
+export async function verifyEmailToken(
+  rawToken: string,
+  context: RequestContext = {},
+  now = new Date(),
+  deps: Pick<TokenRequestDeps, "tokenFactory"> = {},
+): Promise<{ passwordSetupToken: string | null } | null> {
   const hash = tokenHash(rawToken);
-  const userId = await getDatabase().transaction(async (tx) => {
+  const result = await getDatabase().transaction(async (tx) => {
     const [claimed] = await tx.update(authActionTokens).set({ usedAt: now }).where(and(
       eq(authActionTokens.tokenHash, hash),
       eq(authActionTokens.purpose, "email_verification"),
@@ -92,11 +104,43 @@ export async function verifyEmailToken(rawToken: string, context: RequestContext
       gt(authActionTokens.expiresAt, now),
     )).returning({ userId: authActionTokens.userId });
     if (!claimed) return null;
-    await tx.update(users).set({ emailVerified: now, updatedAt: now }).where(eq(users.id, claimed.userId));
-    return claimed.userId;
+    const [account] = await tx.select({ emailVerified: users.emailVerified, passwordHash: users.passwordHash })
+      .from(users).where(eq(users.id, claimed.userId)).limit(1).for("update");
+    const unprovenCredential = Boolean(account && !account.emailVerified && account.passwordHash);
+    if (!unprovenCredential) {
+      await tx.update(users).set({ emailVerified: now, updatedAt: now }).where(eq(users.id, claimed.userId));
+      return { userId: claimed.userId, passwordSetupToken: null };
+    }
+    const setupToken = (deps.tokenFactory ?? secureToken)();
+    await tx.update(users).set({
+      emailVerified: now,
+      passwordHash: null,
+      authVersion: sql`${users.authVersion} + 1`,
+      updatedAt: now,
+    }).where(eq(users.id, claimed.userId));
+    await tx.delete(sessions).where(eq(sessions.userId, claimed.userId));
+    await tx.update(authActionTokens).set({ usedAt: now }).where(and(
+      eq(authActionTokens.userId, claimed.userId),
+      eq(authActionTokens.purpose, "password_reset"),
+      isNull(authActionTokens.usedAt),
+    ));
+    await tx.insert(authActionTokens).values({
+      userId: claimed.userId, purpose: "password_reset", tokenHash: tokenHash(setupToken),
+      expiresAt: new Date(now.getTime() + RESET_TTL_MS), createdAt: now,
+    });
+    return { userId: claimed.userId, passwordSetupToken: setupToken };
   });
-  await recordAuthSecurityEvent({ eventType: "email_verification_completed", outcome: userId ? "success" : "invalid_or_expired", userId, identifier: hash, clientIp: context.clientIp });
-  return Boolean(userId);
+  await recordAuthSecurityEvent({
+    eventType: "email_verification_completed",
+    outcome: result ? (result.passwordSetupToken ? "success_password_setup_required" : "success") : "invalid_or_expired",
+    userId: result?.userId ?? null, identifier: hash, clientIp: context.clientIp,
+  });
+  return result ? { passwordSetupToken: result.passwordSetupToken } : null;
+}
+
+async function hasLinkedProvider(userId: string): Promise<boolean> {
+  const [linked] = await getDatabase().select({ provider: accounts.provider }).from(accounts).where(eq(accounts.userId, userId)).limit(1);
+  return Boolean(linked);
 }
 
 export async function requestPasswordReset(
@@ -105,9 +149,13 @@ export async function requestPasswordReset(
   deps: TokenRequestDeps = {},
 ): Promise<{ accepted: true; deliveryOutcome: AuthEmailDeliveryOutcome }> {
   const now = deps.now ?? new Date();
-  const [user] = await getDatabase().select({ id: users.id, email: users.email, name: users.name, passwordHash: users.passwordHash })
+  const [user] = await getDatabase().select({ id: users.id, email: users.email, name: users.name, passwordHash: users.passwordHash, emailVerified: users.emailVerified })
     .from(users).where(eq(users.email, email)).limit(1);
-  if (!user?.passwordHash) {
+  // A verified, password-less account with no linked sign-in provider is a registrant who has not finished choosing a
+  // password (their setup link expired or was lost). Proof of the mailbox was already given, so it may be reissued.
+  // Accounts that sign in through a provider (for example GitHub) never get a password this way.
+  const awaitingPasswordSetup = Boolean(user && !user.passwordHash && user.emailVerified && !(await hasLinkedProvider(user.id)));
+  if (!user || (!user.passwordHash && !awaitingPasswordSetup)) {
     await recordAuthSecurityEvent({ eventType: "password_reset_requested", outcome: "accepted", identifier: email, clientIp: context.clientIp });
     return { accepted: true, deliveryOutcome: "ineligible" };
   }
