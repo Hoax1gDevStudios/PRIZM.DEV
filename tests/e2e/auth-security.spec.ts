@@ -248,9 +248,13 @@ test("email verification links are single use", async ({ page, request }) => {
   // Verifying proves mailbox ownership, so the password typed at registration (possibly by someone else) is discarded
   // and the verifier is sent to choose their own.
   await page.goto(`/verify-email?token=${rawToken}`);
+  // The emailed token is removed from the address bar as soon as the page loads.
+  await expect.poll(() => new URL(page.url()).search).toBe("");
+  const verifyResponse = page.waitForResponse((response) => response.url().includes("/api/auth/verify-email/complete"));
   await page.getByRole("button", { name: "Verify email" }).click();
-  await page.waitForURL(/\/reset-password\?token=/);
-  const setupToken = new URL(page.url()).searchParams.get("token") ?? "";
+  const setupToken = ((await (await verifyResponse).json()) as { passwordSetupToken?: string }).passwordSetupToken ?? "";
+  await page.waitForURL(/\/reset-password/);
+  await expect.poll(() => new URL(page.url()).search).toBe("");
   expect(setupToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
   expect(setupToken).not.toBe(rawToken);
   const afterVerify = await withDatabase((client) => client.query("select email_verified is not null as verified, password_hash is null as no_password, account_status from users where email = $1", [email]));
@@ -264,6 +268,7 @@ test("email verification links are single use", async ({ page, request }) => {
   // The registration password never works; the verifier's own password does, but only once approved.
   const chosen = "ChosenAfterVerify789";
   await page.goto(`/reset-password?token=${setupToken}`);
+  await expect.poll(() => new URL(page.url()).search).toBe("");
   await page.getByLabel("New password").fill(chosen);
   await page.getByRole("button", { name: "Reset password" }).click();
   await expect(page.getByRole("status")).toContainText("Password reset");
